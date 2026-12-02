@@ -1,0 +1,3 @@
+# Byggen från Tools/flash_display.py
+Tools/build/
+*.pyc

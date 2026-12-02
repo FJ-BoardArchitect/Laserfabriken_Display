@@ -5,19 +5,16 @@
 #include "ui.h"
 #include "bidi_switch_knob.h"
 #include <Preferences.h>
+#include "stm_link.h"
 
 /* Settings persisted on-device (NVS), independent of the STM32 -- purely a
  * display-side behavior, so there's no protocol line and no risk to the
  * STM32's own flash-saved calibration. */
 static Preferences displayPrefs;
 
-/* Hardware UART to STM32 -- GPIO43(U0TX)/GPIO44(U0RX), the board's default
- * UART0 pins. Confirmed via the JC3636K718 schematic that these aren't used
- * by any other peripheral on this board (LCD/touch/knob/audio/mic/battery
- * ADC/SD/RGB all use other pins, USB is native on GPIO19/20) -- they're
- * broken out to the inter-board FPC connector on their own, unclaimed by
- * anything else. Separate from Serial (native USB CDC), so no conflict. */
-HardwareSerial SerialSTM(0);
+/* Link to the STM32: USB, this display being the host (stm_link.h). The
+ * old UART0 (GPIO43/44) link is gone; on UGN those pins still reach the
+ * STM32 and now carry Serial's '#'-prefixed log lines instead. */
 
 static lv_obj_t * meter;
 lv_meter_indicator_t * needle;
@@ -75,6 +72,7 @@ const float maxVal[3] = {100.0f, 1560.0f, 45.0f};
 static float crystal_temp   = 0.0f;  // measured, drives the needle
 static float crystal_output = 0.0f;  // PID output, -1.0..1.0 (not currently rendered, kept for parity/future use)
 static float crystal_tec_v  = 0.0f;  // commanded (not measured) buck voltage
+static float stm_setpoint   = 0.0f;  // last "crystal.setpoint" line from the STM32 (shown in the STM32 box)
 
 static int         lw_step_idx = 0; // 0=1, 1=0.1, 2=0.01
 static const float lw_steps[]  = {1.0f, 0.1f, 0.01f};
@@ -236,17 +234,17 @@ void lv_create_laser_wl_step_ui(void)
  * receive buffer can keep up with. */
 static void send_power(void)
 {
-    SerialSTM.printf("set laser.power %d\r\n", (int)value[0]);
+    stm_link_printf("set laser.power %d\r\n", (int)value[0]);
 }
 
 static void send_wavelength(void)
 {
-    SerialSTM.printf("set crystal.wavelength %.2f\r\n", value[1]);
+    stm_link_printf("set crystal.wavelength %.2f\r\n", value[1]);
 }
 
 static void send_crystal_setpoint(void)
 {
-    SerialSTM.printf("set crystal.setpoint %.4f\r\n", value[2]);
+    stm_link_printf("set crystal.setpoint %.4f\r\n", value[2]);
 }
 
 static void send_laser_state(void)
@@ -257,15 +255,15 @@ static void send_laser_state(void)
      * happens to also currently respond to as a side effect of a separate,
      * unrelated firmware quirk on the STM32 side, not something to rely on. */
     if (g_ui_mode == MODE_UGN) {
-        SerialSTM.print(laser_on ? "crystal.tec on\r\n" : "crystal.tec off\r\n");
+        stm_link_write(laser_on ? "crystal.tec on\r\n" : "crystal.tec off\r\n");
     } else {
-        SerialSTM.print(laser_on ? "laser on\r\n" : "laser off\r\n");
+        stm_link_write(laser_on ? "laser on\r\n" : "laser off\r\n");
     }
 }
 
 static void send_crystal_tec_state(void)
 {
-    SerialSTM.print(crystal_tec_on ? "crystal.tec on\r\n" : "crystal.tec off\r\n");
+    stm_link_write(crystal_tec_on ? "crystal.tec on\r\n" : "crystal.tec off\r\n");
 }
 
 // ── Receiving state pushed from the STM32 ───────────────────────────────────
@@ -285,7 +283,13 @@ static void process_stm_line(const char *line)
     int   ival;
     float fval;
 
-    if (sscanf(line, "set laser.power %d", &ival) == 1) {
+    char hello_mode[8];
+    if (sscanf(line, "hello %7s fw=", hello_mode) == 1) {
+        /* STM32's answer to our hello (stm_link.cpp): board type decides
+         * the UI, same as the older "set device.mode" line still does. */
+        if (strcmp(hello_mode, "UGN") == 0)       { g_ui_mode = MODE_UGN;  g_mode_known = 1; }
+        else if (strcmp(hello_mode, "SPUD") == 0) { g_ui_mode = MODE_SPUD; g_mode_known = 1; }
+    } else if (sscanf(line, "set laser.power %d", &ival) == 1) {
         value[0] = (float)ival;
         g_values_known = 1;
     } else if (sscanf(line, "set crystal.wavelength %f", &fval) == 1) {
@@ -293,6 +297,7 @@ static void process_stm_line(const char *line)
         g_values_known = 1;
     } else if (sscanf(line, "crystal.setpoint %f", &fval) == 1) {
         value[2] = fval;
+        stm_setpoint = fval;
         g_values_known = 1;
     } else if (sscanf(line, "crystal.temp %f", &fval) == 1) {
         crystal_temp = fval;
@@ -314,27 +319,27 @@ static void process_stm_line(const char *line)
     } else if (strcmp(line, "laser off") == 0) {
         laser_on = false;
     } else if (strcmp(line, "crystal.tec on") == 0) {
-        laser_on = true;       // UGN-mode button state -- see send_laser_state()/update_laser_button_ui()
         crystal_tec_on = true; // SPUD-mode button state -- see send_crystal_tec_state()/update_tec_button_ui()
+        if (g_ui_mode == MODE_UGN) laser_on = true;   // UGN: the laser button IS the TEC button
     } else if (strcmp(line, "crystal.tec off") == 0) {
-        laser_on = false;
         crystal_tec_on = false;
+        if (g_ui_mode == MODE_UGN) laser_on = false;
     }
     /* anything else (e.g. the STM32's own "OK ..."/"ERR ..." replies to
      * whatever this screen just sent) is silently ignored -- not one of
      * the lines this function understands. */
 }
 
-/* Drains whatever SerialSTM has buffered and feeds complete lines to
- * process_stm_line(). Never writes back to SerialSTM -- state received
+/* Drains whatever the STM32 link has buffered and feeds complete lines to
+ * process_stm_line(). Never writes back -- state received
  * here must not be echoed, or every sync would bounce back and forth. */
 static void drain_stm_uart(void)
 {
     static char    buf[48];
     static uint8_t pos = 0;
 
-    while (SerialSTM.available()) {
-        char c = (char)SerialSTM.read();
+    while (stm_link_available()) {
+        char c = (char)stm_link_read();
         if (c == '\r' || c == '\n') {
             if (pos > 0) {
                 buf[pos] = '\0';
@@ -451,6 +456,12 @@ static lv_obj_t * ui_ugnTempLabel     = NULL;
 static lv_obj_t * ui_ugnSetpointLabel = NULL;
 static lv_obj_t * ui_ugnTecVLabel     = NULL;
 
+/* "STM32" box (UGN mode): everything in it comes from lines the STM32 sent,
+ * nothing from local knob state -- so if the setpoint shown here matches
+ * the one on the gauge, the round trip over the link works. */
+static lv_obj_t * ui_stmBox           = NULL;
+static lv_obj_t * ui_stmSetpointLabel = NULL;
+
 /* Plain text, not gauges -- occupies the area meter2/ui_Arc2 vacate in UGN
  * mode. Created once, both modes, hidden by default; apply_ui_mode() toggles
  * visibility, lvgl_render_task() updates the text. */
@@ -458,15 +469,40 @@ void lv_create_ugn_text_labels(void)
 {
     extern lv_obj_t *ui_Screen1;
 
-    ui_ugnTempLabel = lv_label_create(ui_Screen1);
-    lv_obj_set_width(ui_ugnTempLabel, LV_SIZE_CONTENT);
-    lv_obj_set_height(ui_ugnTempLabel, LV_SIZE_CONTENT);
-    lv_obj_set_pos(ui_ugnTempLabel, 94, -15);
-    lv_obj_set_align(ui_ugnTempLabel, LV_ALIGN_CENTER);
+    /* Bordered box on the right of the gauge holding the STM32-reported
+     * values as a column: title, temperature, setpoint, TEC voltage. Sized
+     * to stay inside the round panel at that offset (right edge ~155 px
+     * from centre at y <= 62 px). */
+    ui_stmBox = lv_obj_create(ui_Screen1);
+    lv_obj_set_size(ui_stmBox, 130, 84);
+    lv_obj_set_pos(ui_stmBox, 90, 20);
+    lv_obj_set_align(ui_stmBox, LV_ALIGN_CENTER);
+    lv_obj_clear_flag(ui_stmBox, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(ui_stmBox, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(ui_stmBox, LV_OPA_40, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(ui_stmBox, lv_color_hex(0x808080), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_width(ui_stmBox, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_radius(ui_stmBox, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_all(ui_stmBox, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_row(ui_stmBox, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_flex_flow(ui_stmBox, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(ui_stmBox, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_add_flag(ui_stmBox, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t * stmTitle = lv_label_create(ui_stmBox);
+    lv_label_set_text(stmTitle, "STM32");
+    lv_obj_set_style_text_color(stmTitle, lv_color_hex(0x808080), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(stmTitle, &lv_font_montserrat_10, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_ugnTempLabel = lv_label_create(ui_stmBox);
     lv_label_set_text(ui_ugnTempLabel, "Temp: -- C");
     lv_obj_set_style_text_color(ui_ugnTempLabel, lv_color_hex(0xD8D5D5), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_font(ui_ugnTempLabel, &lv_font_montserrat_14, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_add_flag(ui_ugnTempLabel, LV_OBJ_FLAG_HIDDEN);
+
+    ui_stmSetpointLabel = lv_label_create(ui_stmBox);
+    lv_label_set_text(ui_stmSetpointLabel, "SP: -- C");
+    lv_obj_set_style_text_color(ui_stmSetpointLabel, lv_color_hex(0xD8D5D5), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_stmSetpointLabel, &lv_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
 
     /* Positioned at meter's own bottom (same offset ui_power uses for SPUD's
      * power readout, -71,57 -- meter is reused, not recreated, for UGN's
@@ -492,15 +528,10 @@ void lv_create_ugn_text_labels(void)
     lv_obj_set_style_text_font(ui_ctStepLabel, &lv_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_add_flag(ui_ctStepLabel, LV_OBJ_FLAG_HIDDEN);
 
-    ui_ugnTecVLabel = lv_label_create(ui_Screen1);
-    lv_obj_set_width(ui_ugnTecVLabel, LV_SIZE_CONTENT);
-    lv_obj_set_height(ui_ugnTecVLabel, LV_SIZE_CONTENT);
-    lv_obj_set_pos(ui_ugnTecVLabel, 94, 45);
-    lv_obj_set_align(ui_ugnTecVLabel, LV_ALIGN_CENTER);
-    lv_label_set_text(ui_ugnTecVLabel, "TEC V: -- (commanded)");
+    ui_ugnTecVLabel = lv_label_create(ui_stmBox);
+    lv_label_set_text(ui_ugnTecVLabel, "TEC V: --");
     lv_obj_set_style_text_color(ui_ugnTecVLabel, lv_color_hex(0x808080), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_font(ui_ugnTecVLabel, &lv_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_add_flag(ui_ugnTecVLabel, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* Switches the on-screen widgets between SPUD's laser-oriented layout and
@@ -540,9 +571,8 @@ void apply_ui_mode(uint8_t mode)
     /* UGN-only text readout, in the area the right gauge just vacated
      * (ui_ugnSetpointLabel itself now sits on meter's own face, see
      * lv_create_ugn_text_labels(), but is still UGN-only chrome). */
-    if (ugn) lv_obj_clear_flag(ui_ugnTempLabel, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(ui_ugnTempLabel, LV_OBJ_FLAG_HIDDEN);
+    if (ugn) lv_obj_clear_flag(ui_stmBox, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(ui_stmBox, LV_OBJ_FLAG_HIDDEN);
     if (ugn) lv_obj_clear_flag(ui_ugnSetpointLabel, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(ui_ugnSetpointLabel, LV_OBJ_FLAG_HIDDEN);
-    if (ugn) lv_obj_clear_flag(ui_ugnTecVLabel, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(ui_ugnTecVLabel, LV_OBJ_FLAG_HIDDEN);
     if (ugn) lv_obj_clear_flag(ui_ctStepLabel, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(ui_ctStepLabel, LV_OBJ_FLAG_HIDDEN);
 
     /* Left gauge range: temperature (UGN) vs laser power (SPUD). The x10
@@ -581,9 +611,8 @@ static void hide_all_for_boot(void)
     lv_obj_add_flag(ui_Label1,  LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui_Label12, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_add_flag(ui_ugnTempLabel,     LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui_stmBox,           LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui_ugnSetpointLabel, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(ui_ugnTecVLabel,     LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui_ctStepLabel,      LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -774,8 +803,8 @@ void setup()
     if (dim_timeout_ms < DIM_TIMEOUT_MIN_MS || dim_timeout_ms > DIM_TIMEOUT_MAX_MS) {
         dim_timeout_ms = DIM_TIMEOUT_MS_DEFAULT;  // guard against corrupt/first-ever NVS read
     }
-    Serial.begin(115200);
-    SerialSTM.begin(115200, SERIAL_8N1, 44, 43);  // RX=GPIO44(U0RX), TX=GPIO43(U0TX)
+    Serial.begin(115200);   // UART0 (USB CDC On Boot must be Disabled) -- log only, see stm_link.h
+    stm_link_begin(FW_VERSION);
     Touch_Init();
     lcd_lvgl_Init();
     /* Stable handle to the touch device for polling its press state directly
@@ -830,6 +859,13 @@ static void user_encoder_loop_task(void *arg)
 {
     for (;;) {
         EventBits_t even = xEventGroupWaitBits(knob_even_, BIT_EVEN_ALL, pdTRUE, pdFALSE, pdMS_TO_TICKS(5000));
+#ifdef KNOB_DEBUG
+        /* Bench diagnostics: report the raw encoder state over the STM32
+         * link as '#' comment lines (the STM32 ignores them, and in a Debug
+         * build mirrors them to its SWD console). Build with -DKNOB_DEBUG. */
+        stm_link_printf("# knob ev=%u a=%d b=%d handle=%d\r\n", (unsigned)even,
+                        digitalRead(KNOB_ENCODER_A_PIN), digitalRead(KNOB_ENCODER_B_PIN), s_knob != NULL);
+#endif
 
         if (settings_overlay != NULL) {
             /* Settings overlay open -- knob adjusts dim_timeout_ms instead of
@@ -890,6 +926,7 @@ static void lvgl_render_task(void *arg)
 {
     float    prev[3]              = {-1.0f, -1.0f, -1.0f};
     float    prev_crystal_temp    = -1000.0f;
+    float    prev_stm_setpoint    = -1000.0f;
     float    prev_crystal_tec_v   = -1000.0f;
     bool     lo                   = false;
     bool     prev_laser_on        = false;
@@ -964,6 +1001,11 @@ static void lvgl_render_task(void *arg)
                  * has its own readout (ui_ugnTempLabel), just not tied to the
                  * needle. Same x10 integer-scale convention as meter2's
                  * wavelength handling above. */
+                if (stm_setpoint != prev_stm_setpoint) {
+                    prev_stm_setpoint = stm_setpoint;
+                    snprintf(buf, sizeof(buf), "SP: %.2f C", stm_setpoint);
+                    lv_label_set_text(ui_stmSetpointLabel, buf);
+                }
                 if (crystal_temp != prev_crystal_temp) {
                     prev_crystal_temp = crystal_temp;
                     snprintf(buf, sizeof(buf), "Temp: %.2f C", crystal_temp);
@@ -1097,4 +1139,8 @@ void set_active_meter(int index)
     }
 }
 
-void loop() {}
+void loop()
+{
+    stm_link_task();   /* USB host housekeeping + mount/hello state machine */
+    delay(1);
+}

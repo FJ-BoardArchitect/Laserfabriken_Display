@@ -38,7 +38,7 @@ Följande inställningar är bekräftat fungerande (verifierad flashning på rik
 | Inställning | Värde |
 |---|---|
 | Board | `ESP32S3 Dev Module` |
-| USB CDC On Boot | `Enabled` |
+| USB CDC On Boot | `Disabled` **(ändrat 2026-10-08, se nedan)** |
 | CPU Frequency | `240MHz (WiFi)` |
 | Core Debug Level | `None` |
 | USB DFU On Boot | `Disabled` |
@@ -53,16 +53,56 @@ Följande inställningar är bekräftat fungerande (verifierad flashning på rik
 | PSRAM | `OPI PSRAM` |
 | Upload Mode | `UART0 / Hardware CDC` |
 | Upload Speed | `921600` |
-| USB Mode | `Hardware CDC and JTAG` |
+| USB Mode | `USB-OTG (TinyUSB)` **(ändrat 2026-10-08, USB-host-länk till STM32)** |
 | Zigbee Mode | `Disabled` |
 
-**`USB CDC On Boot: Enabled` är kritiskt** — annars hamnar `Serial` (USB-debug) på samma fysiska UART0-pinnar som `SerialSTM` (kommunikationen till STM32) använder, och de två krockar. Se kommentaren högst upp i `KnobRGBControl.ino`.
+**Sedan 2026-10-08 (USB-host-länken, `stm_link.h`):** displayen är USB-*host* mot STM32 och kräver `USB Mode: USB-OTG (TinyUSB)` + `USB CDC On Boot: Disabled`. Med CDC On Boot aktiverat startar kärnan TinyUSB:s *device*-stack på samma PHY vid boot och host-läget kan inte startas. `Serial` blir då UART0 (GPIO43/44) och används bara för logg (`# link: ...`-rader), som STM32 på UGN vidarebefordrar till sin SWD-konsol. Kräver ESP32-kärna **3.3.12 eller nyare** (USBHost-biblioteket). Flashning: håll BOOT vid uppstart och koppla displayens USB-C till PC:n — auto-reset via 1200 bps fungerar inte i host-läge. Stycket nedan beskriver det gamla UART-upplägget.
+
+**(Gammalt, före 2026-10-08:) `USB CDC On Boot: Enabled` är kritiskt** — annars hamnar `Serial` (USB-debug) på samma fysiska UART0-pinnar som `SerialSTM` (kommunikationen till STM32) använder, och de två krockar. Se kommentaren högst upp i `KnobRGBControl.ino`.
 
 ### 2.3 Flashning
+
+**Enklast: `Tools/flash_display.py`.** Scriptet frågar vilken firmware som ska byggas:
+
+1. **usbc** — för **SPUD**: displayen är USB-host på SPUD:s USB-C. Bygger arbetskatalogen (gren `usb-c-Test`)
+   med USB Mode "USB-OTG (TinyUSB)" och CDC On Boot "Disabled".
+2. **uart** — för **UGN**: UART0 över FPC:n till UGN:s M8-kontakt. Bygger gren `main`
+   (exporteras med `git archive`, arbetskatalogen rörs inte) med USB Mode
+   "Hardware CDC and JTAG" och CDC On Boot "Enabled".
+
+Därefter bygger det via arduino-cli (Arduino IDE:s inbyggda hittas automatiskt), väntar
+på att displayen sätts i bootloadern och flashar. Inga pip-paket, se `Tools/requirements.txt`.
+
+```bash
+python3 Tools/flash_display.py                   # meny, bygg, flasha
+python3 Tools/flash_display.py --variant usbc    # utan meny (usbc | uart | demo)
+python3 Tools/flash_display.py --variant uart --ref dev_fj   # UART-varianten från annan gren
+python3 Tools/flash_display.py --build-only      # bara bygga (Tools/build/<variant>/)
+python3 Tools/flash_display.py --variant demo    # simulerad STM32 (avsnitt 2.4), inte i menyn
+python3 Tools/flash_display.py --knob-debug      # med encoder-diagnostik över länken
+```
+
+Kom ihåg att USB-host-firmwaren aldrig syns på datorn: håll **BOOT** nedtryckt när displayen
+får ström, scriptet säger till när. UART-firmwaren syns på datorn när den kör, så där
+behövs BOOT bara om displayen kommer från ett host-bygge. Den gamla `KnobRGBControl/build/`-mappen i repot är
+ett UART-bygge från 2026-10-06 och ska inte användas.
 
 Med bas-kortet (Guitions egna, med USB-C och strömbrytare): koppla in FPC-kabeln mellan displaymodulen och bas-kortet, slå på strömbrytaren, anslut USB-C, välj rätt port i Arduino IDE, tryck Upload.
 
 Går även att flasha *via* UGN-kortets egen USB-port, utan att öppna displaymodulen eller koppla in dess separata USB-C — STM32-firmwaren fungerar som en transparent USB↔UART-brygga till displayens ROM-bootloader för det syftet. Se `Laserfabriken_v1/Docs/esp32_display_firmware_update.md` för hela flödet (`Tools/display-updater/flash_display.py`).
+
+### 2.4 Demobygge utan STM32-kort (`STM_LINK_FAKE`)
+
+`KnobRGBControl/stm_link_fake.cpp` är en simulerad STM32 bakom samma `stm_link`-API: den svarar på hello, skickar hela tillståndet, ger auktoritativa svar på varje `set` (klampar `laser.power` till 0–100), strömmar kristalltemperatur/utsignal/TEC-spänning med 5 Hz och ändrar `laser.power` var 20:e sekund som om någon skrivit i STM32:s CLI. Radformaten är kopierade från `send_state()`/`confirm()` i `cli.c`. **Testar bara parsern och UI:t, inte USB-länken** — USB-host-stacken startas inte alls i det här bygget.
+
+Byggs genom att definiera `STM_LINK_FAKE` (då kompileras `stm_link.cpp` bort). Med arduino-cli, samma FQBN som vanligt plus:
+
+```
+--build-property "compiler.cpp.extra_flags=-DSTM_LINK_FAKE"                               # SPUD-skärmen
+--build-property "compiler.cpp.extra_flags=-DSTM_LINK_FAKE -DSTM_LINK_FAKE_MODE=\"UGN\""   # UGN-skärmen
+```
+
+I Arduino IDE: lägg `#define STM_LINK_FAKE` överst i både `stm_link.cpp` och `stm_link_fake.cpp` (och ta bort det igen). Statussidan visar `up (FAKE)` i det här läget. Displayen syns inte på PC:n när demobygget kör (varken host- eller device-stack), så omflashning kräver BOOT vid uppstart precis som för host-bygget.
 
 ---
 
